@@ -10,16 +10,16 @@ name: Deploy a Pages project from its own script
 #
 # The route that keeps a project's own checks in the path is the project's own deploy script: the
 # repos that have one (`tools/deploy.sh`) run their gates and refuse the upload on any non-zero
-# exit. This workflow runs that script on push, so the same checks that run in CI are the ones that
-# stand between a tree and the public page.
+# exit. This workflow runs that script on push, so the checks that run in CI are the ones standing
+# between a tree and the public page.
 #
 # The token is account-wide, and that is measured rather than assumed. Cloudflare's permission list
 # offers "Cloudflare Pages Edit - grants access to create, edit and delete Cloudflare Pages
-# projects", with no per-project resource selector, and a token made for one project can read
-# another project's deployments (2026-12-11: the aethon-pages-deploy token read datum-legal's
-# deployment list). So one secret covers every project it is installed in and a leak costs the whole
-# account's Pages. The guard has to be the trigger and the workflow, not the token's scope: this
-# workflow only runs on `workflow_call`, and each caller runs it on push to main only.
+# projects", with no per-project resource selector, and a token made for one project reads another
+# project's deployments (2026-12-11: the aethon-pages-deploy token read datum-legal's deployment
+# list). So one secret covers every project it is installed in, and a leak costs the whole account's
+# Pages. The guard has to be the trigger and the workflow, not the token's scope: this workflow only
+# runs on `workflow_call`, and each caller runs it on push to main only.
 #
 # Adopt per project, as it is touched:
 #
@@ -113,17 +113,7 @@ jobs:
             echo "COULD-NOT-MEASURE: the deployment list was not readable, so this run cannot name what it published"
             exit 0
           fi
-          echo "$body" | python3 -c "
-import json,sys
-d=json.load(sys.stdin)
-r=(d.get('result') or [])
-if not r:
-    print('COULD-NOT-MEASURE: the deployment list came back empty')
-else:
-    t=r[0]
-    print('live deployment:', t.get('short_id') or t.get('id'), 'created', t.get('created_on'), 'url', t.get('url'))
-    print('environment:', t.get('environment'))
-"
+          echo "$body" | jq -r 'if (.result | length) == 0 then "COULD-NOT-MEASURE: the deployment list came back empty" else (.result[0] | "live deployment: \(.short_id // .id) created \(.created_on) environment \(.environment) url \(.url)") end'
 
       - name: Read the public URL a visitor would get
         if: inputs.live_url != ''
