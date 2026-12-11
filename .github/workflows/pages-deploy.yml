@@ -1,0 +1,137 @@
+name: Deploy a Pages project from its own script
+
+# Why this is one reusable workflow and not 83 copies.
+#
+# Measured 2026-12-11 with the Cloudflare API: the account has 83 Pages projects and every one of
+# them has `source.type = none`. Not one project deploys from Git, so a push has never published
+# anything in this account - every deploy that ever happened was somebody running `wrangler pages
+# deploy` from a machine. That is why a policy page stayed wrong after its fix was pushed, and why a
+# page has had to be fixed twice in two days.
+#
+# The route that keeps a project's own checks in the path is the project's own deploy script: the
+# repos that have one (`tools/deploy.sh`) run their gates and refuse the upload on any non-zero
+# exit. This workflow runs that script on push, so the same checks that run in CI are the ones that
+# stand between a tree and the public page.
+#
+# The token is account-wide, and that is measured rather than assumed. Cloudflare's permission list
+# offers "Cloudflare Pages Edit - grants access to create, edit and delete Cloudflare Pages
+# projects", with no per-project resource selector, and a token made for one project can read
+# another project's deployments (2026-12-11: the aethon-pages-deploy token read datum-legal's
+# deployment list). So one secret covers every project it is installed in and a leak costs the whole
+# account's Pages. The guard has to be the trigger and the workflow, not the token's scope: this
+# workflow only runs on `workflow_call`, and each caller runs it on push to main only.
+#
+# Adopt per project, as it is touched:
+#
+#   # .github/workflows/deploy.yml in the project repo
+#   name: Deploy
+#   on:
+#     push: { branches: [main] }
+#     workflow_dispatch:
+#   concurrency: { group: pages-deploy-<project>, cancel-in-progress: false }
+#   permissions: { contents: read }
+#   jobs:
+#     deploy:
+#       uses: aethongroup/.github/.github/workflows/pages-deploy.yml@main
+#       with:
+#         project: <pages-project-name>
+#         live_url: https://<project>.pages.dev
+#       secrets: inherit
+#
+# `secrets: inherit` passes the repo's CLOUDFLARE_API_TOKEN through. A project without the secret
+# fails here and says so, which is the correct outcome: a deploy that cannot authenticate must not
+# look like a deploy that had nothing to do.
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: Cloudflare Pages project name, exactly as the API spells it
+        required: true
+        type: string
+      deploy_script:
+        description: The repo's own deploy script, run with sh. It must run the project's checks before it uploads.
+        required: false
+        type: string
+        default: tools/deploy.sh
+      live_url:
+        description: Optional public URL to read after the deploy, so the run records what a visitor now gets
+        required: false
+        type: string
+        default: ''
+    secrets:
+      CLOUDFLARE_API_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: The deploy script is there before anything runs it
+        run: |
+          set -euo pipefail
+          if [ ! -f "${{ inputs.deploy_script }}" ]; then
+            echo "FAIL: no deploy script at ${{ inputs.deploy_script }} in ${{ github.repository }}."
+            echo "This workflow does not guess a deploy: name the script with the deploy_script input, or add one that runs the project's checks before it uploads."
+            exit 1
+          fi
+          echo "deploy script: ${{ inputs.deploy_script }}"
+          echo "pages project: ${{ inputs.project }}"
+
+      - name: Deploy, with the project's own gates in front of the upload
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: 958e5017e0e74e6858938ea978382ae9
+        run: |
+          set -euo pipefail
+          # The script's exit code is the verdict. Its gates print their own reasons and refuse the
+          # upload on anything non-zero, including "could not run", so a gate that cannot run never
+          # becomes a deploy.
+          sh "${{ inputs.deploy_script }}"
+
+      - name: Record which deployment is now live
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: 958e5017e0e74e6858938ea978382ae9
+        run: |
+          set -euo pipefail
+          api="https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/pages/projects/${{ inputs.project }}/deployments"
+          # The deploy step has just succeeded; this read says which deployment it produced, so the
+          # run log answers "what is live" without anyone opening the dashboard.
+          body=$(curl -fsS --max-time 20 -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" "$api?page=1" || true)
+          if [ -z "$body" ]; then
+            echo "COULD-NOT-MEASURE: the deployment list was not readable, so this run cannot name what it published"
+            exit 0
+          fi
+          echo "$body" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+r=(d.get('result') or [])
+if not r:
+    print('COULD-NOT-MEASURE: the deployment list came back empty')
+else:
+    t=r[0]
+    print('live deployment:', t.get('short_id') or t.get('id'), 'created', t.get('created_on'), 'url', t.get('url'))
+    print('environment:', t.get('environment'))
+"
+
+      - name: Read the public URL a visitor would get
+        if: inputs.live_url != ''
+        run: |
+          set -euo pipefail
+          # Bytes, not a status code: a 200 for the previous copy is exactly the failure this whole
+          # workflow exists to stop. This prints the fingerprint the page now serves.
+          code=$(curl -sS -o /tmp/live.html -w '%{http_code}' --max-time 20 -H 'cache-control: no-cache' "${{ inputs.live_url }}")
+          size=$(wc -c < /tmp/live.html)
+          echo "live: ${{ inputs.live_url }} -> $code, $size bytes, sha256 $(sha256sum /tmp/live.html | cut -d' ' -f1)"
+          test "$code" = 200 || { echo "FAIL: the live page answered $code after a deploy that reported success"; exit 1; }
