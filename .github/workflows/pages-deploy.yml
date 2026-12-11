@@ -36,6 +36,7 @@ name: Deploy a Pages project from its own script
 #       with:
 #         project: <pages-project-name>
 #         live_url: https://<project>.pages.dev
+#         api_path: /api/health        # only if the project has an API
 #       secrets: inherit
 #
 # `secrets: inherit` passes the repo's CLOUDFLARE_API_TOKEN through. A project without the secret
@@ -56,6 +57,11 @@ on:
         default: tools/deploy.sh
       live_url:
         description: Optional public URL to read after the deploy, so the run records what a visitor now gets
+        required: false
+        type: string
+        default: ''
+      api_path:
+        description: Optional API path to assert on that URL, e.g. /api/health. Set it when the project has an API; a static site passes nothing and is not asked to have one.
         required: false
         type: string
         default: ''
@@ -156,3 +162,61 @@ jobs:
           size=$(wc -c < /tmp/live.html)
           echo "live: ${{ inputs.live_url }} -> $code, $size bytes, sha256 $(sha256sum /tmp/live.html | cut -d' ' -f1)"
           test "$code" = 200 || { echo "FAIL: the live page answered $code after a deploy that reported success"; exit 1; }
+
+      - name: An api_path without a live_url cannot be asserted
+        if: inputs.api_path != '' && inputs.live_url == ''
+        run: |
+          echo "FAIL: api_path was set to ${{ inputs.api_path }} but live_url was not, so there is no site to ask."
+          echo "      Pass live_url too, or drop api_path if this project has no API."
+          exit 1
+
+      - name: The API answers as an API, not with the page's HTML
+        # The same rule as aethon-desktop's tools/release/assert-pages-api.sh, written inline because a
+        # reusable workflow's steps run with the CALLER's repository checked out: a script committed here
+        # is not in that workspace. If the rule changes, it changes in both places - the shape of the wrong
+        # answer is the same in both.
+        #
+        # Why it is here rather than in each project: a Pages deploy that uploads the static files and no
+        # Functions bundle answers /api/* with index.html - a 200, alive-looking, wrong, and no error
+        # anywhere. Seen twice on 2026-12-08/09 in different products. One request per deploy closes the
+        # class, and putting it in the reusable means the next site to adopt it inherits the check instead
+        # of inheriting nothing.
+        #
+        # It does not trust the status code and does not trust the content-type alone: a misconfigured site
+        # can serve the shell as application/json. A 5xx, a text/html content-type, or a body that opens
+        # with an HTML document all fail.
+        if: inputs.api_path != '' && inputs.live_url != ''
+        run: |
+          set -euo pipefail
+          URL="${{ inputs.live_url }}"
+          URL="${URL%/}/$(printf '%s' '${{ inputs.api_path }}' | sed 's|^/||')"
+          hdr=$(mktemp); body=$(mktemp); trap 'rm -f "$hdr" "$body"' EXIT
+          code=$(curl -sS -D "$hdr" -o "$body" -w '%{http_code}' --retry 3 --retry-all-errors \
+                   -H 'cache-control: no-cache' "$URL" 2>/dev/null) || code=000
+          code=${code:-000}
+          if [ "$code" = 000 ]; then
+            echo "COULD-NOT-RUN: $URL could not be reached, so whether it answers as an API is unknown"
+            exit 3
+          fi
+          ctype=$(grep -i '^content-type:' "$hdr" | tail -1 | tr -d '\r' | cut -d: -f2- | sed 's/^ *//')
+          first=$(head -c 200 "$body" | tr -d '\n' | cut -c1-120)
+          echo "$URL -> $code   content-type: ${ctype:-none}"
+          echo "first bytes: $first"
+          if [ "$code" -ge 500 ]; then
+            echo "FAIL: the API path answered $code after a deploy that reported success"
+            exit 1
+          fi
+          case "$ctype" in
+            *text/html*)
+              echo "FAIL: $URL answered text/html, so this deploy is serving the site's page for an API path."
+              echo "      A Pages deploy that uploads the static files and no Functions bundle does exactly this."
+              exit 1
+              ;;
+          esac
+          case "$first" in
+            '<!doctype'*|'<!DOCTYPE'*|'<html'*|'<HTML'*)
+              echo "FAIL: $URL answered an HTML document, so the API path is being served by the site's shell."
+              exit 1
+              ;;
+          esac
+          echo "the API path answers as an API"
