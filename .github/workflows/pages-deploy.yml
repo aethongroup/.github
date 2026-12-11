@@ -60,6 +60,37 @@ on:
         type: string
         default: ''
     secrets:
+      # CLOUDFLARE_API_TOKEN - where this secret lives, and what happens when it leaks.
+      #
+      # It lives in exactly one place per adopting repo: that repo's Actions secret, named
+      # CLOUDFLARE_API_TOKEN, passed here by the caller's `secrets: inherit`. It never goes in a file
+      # in the repo, never in a workflow `env:` at file scope, never echoed, never in a command line
+      # that a shell history or a process list can read. If a deploy needs it locally, that is a
+      # person running the project's script with the token in their own environment, not this.
+      #
+      # It is account-wide (see above), so rotating it is one action that touches every adopting
+      # repo at once, and a leak is an event about all 83 projects rather than about one page.
+      #
+      # Rotate:
+      #   1. Create a new token in the Cloudflare dashboard with Cloudflare Pages:Edit on the account,
+      #      nothing else, and note the date it was made.
+      #   2. Set it in every adopting repo: gh secret set CLOUDFLARE_API_TOKEN --repo <owner>/<repo>
+      #   3. Push one harmless commit to one adopting project and confirm that run is green and names
+      #      a new deployment. A rotation that was never used is a rotation nobody has checked.
+      #   4. Delete the old token, and say in the commit or the issue which day it was rotated.
+      #
+      # If it is ever exposed - pasted in a chat, printed in a log, committed to a repo, or seen in a
+      # third place - treat every project as affected until proved otherwise:
+      #   1. Delete the token first. Deleting it is what stops the exposure; reading logs is not.
+      #   2. List deployments per project for the exposure window:
+      #      GET /accounts/958e5017e0e74e6858938ea978382ae9/pages/projects/<project>/deployments
+      #      Anything deployed in that window that does not correspond to a commit on main was not
+      #      ours.
+      #   3. List the projects themselves and check for one that was created, renamed or had a domain
+      #      added in the window: GET /accounts/<account>/pages/projects
+      #   4. Redeploy every affected project from a known-good commit, through this workflow, so the
+      #      redeploy carries the project's own gates.
+      #   5. Only then create the replacement token, and rotate it through the steps above.
       CLOUDFLARE_API_TOKEN:
         required: true
 
