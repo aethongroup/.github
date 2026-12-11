@@ -99,6 +99,16 @@ on:
       #   5. Only then create the replacement token, and rotate it through the steps above.
       CLOUDFLARE_API_TOKEN:
         required: true
+      # GITHUB_RELEASES_TOKEN - optional, for a project whose deploy script reads releases.
+      #
+      # The built-but-not-served gate lists another private repo's releases, drafts included, and a
+      # draft is visible only to a token with write access to that repo. The per-run github.token is
+      # scoped to the repo the workflow runs in, so it cannot stand in. A project whose script has that
+      # gate passes this secret and the deploy step hands it to the script as GITHUB_TOKEN, the name
+      # every gate reads. Nothing is invented when it is absent: the script decides what to do with no
+      # token, and datumhq's own tools/deploy.sh refuses the deploy rather than skipping the check.
+      GITHUB_RELEASES_TOKEN:
+        required: false
 
 permissions:
   contents: read
@@ -129,6 +139,9 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: 958e5017e0e74e6858938ea978382ae9
+          # Read by the project's own gates. Empty for a project that passes no release token, which
+          # is a state its script reports rather than one this workflow hides.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_RELEASES_TOKEN }}
         run: |
           set -euo pipefail
           # The script's exit code is the verdict. Its gates print their own reasons and refuse the
