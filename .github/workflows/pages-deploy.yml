@@ -43,6 +43,14 @@ name: Deploy a Pages project from its own script
 # fails here and says so, which is the correct outcome: a deploy that cannot authenticate must not
 # look like a deploy that had nothing to do.
 
+# A project's version.json usually carries a source_commit, and it names the newest commit that
+# changed source - not necessarily the commit whose pins shipped, because a pins-only commit touches
+# files the build rewrites. That is a provenance gap, not drift. Do not "fix" it by making
+# source_commit name the pins commit: it reopens the stamp loop the exclusion exists to prevent.
+# The honest check is two facts together - the live source_commit is an ancestor of main, and the live
+# pins equal main's or appear in some commit on main. datumhq/README.md has the long version under
+# "What version.json's source_commit names, and what it does not".
+
 on:
   workflow_call:
     inputs:
